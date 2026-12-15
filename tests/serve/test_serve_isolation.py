@@ -15,7 +15,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # The paths that a release without the server deletes.
-SERVER_PARTS = ("praxis/serve/", "docker/", "tests/serve/", "demo/so101/")
+SERVER_PARTS = (
+    "praxis/serve/",
+    "docker/",
+    "tests/serve/",
+    "demo/so101/",
+    # The policy server of the Trainium subpackage and its protocol test.
+    "praxis/aws_trainium/serve/",
+    "praxis/aws_trainium/tests/test_serve.py",
+)
 # Packages that only the server may need. The core must not list them.
 SERVER_ONLY = {"fastapi", "starlette", "uvicorn", "websockets", "msgpack", "modal"}
 

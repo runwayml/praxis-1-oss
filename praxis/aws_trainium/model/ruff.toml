@@ -1,0 +1,2 @@
+# The Neuron model package. It keeps its own style; the praxis lint and format rules skip it.
+exclude = ["*.py"]
