@@ -449,7 +449,9 @@ class ServedPolicy:
             and not (k == "precompute" and params.parse_on_off(o[k]) is False)
         )
         if self.schedule == "rtc":
-            self.rtc, self.periodic = _rtc_session(factory, o, context_mode)
+            self.rtc, self.periodic = _rtc_session(
+                factory, o, context_mode, self.schedule
+            )
         elif self.schedule == "periodic_chunked":
             # The chunked schedule over the periodic flow: the same answers as a
             # chunked call, the image work done as the samples arrive.
@@ -459,10 +461,18 @@ class ServedPolicy:
                     f"{bad} set the real-time junction; schedule=periodic_chunked "
                     "plays each chunk to its end"
                 )
-            _, self.periodic = _rtc_session(factory, o, context_mode)
+            _, self.periodic = _rtc_session(factory, o, context_mode, self.schedule)
         elif rtc_keys:
+            # The rtc_* keys set the junction of schedule=rtc. The other keys
+            # set the periodic flow, which periodic_chunked runs too.
+            if any(k.startswith("rtc_") for k in rtc_keys):
+                raise ValueError(
+                    f"{rtc_keys} set the real-time schedule; add schedule=rtc to "
+                    "use them"
+                )
             raise ValueError(
-                f"{rtc_keys} set the real-time schedule; add schedule=rtc to use them"
+                f"{rtc_keys} set the periodic flow; add schedule=periodic_chunked "
+                "or schedule=rtc to use them"
             )
         if (
             context_mode == "observed"
@@ -1012,9 +1022,13 @@ def _chunked_only(o: dict, d: dict, context_mode: str) -> bool:
 
 
 def _rtc_session(
-    factory: PolicyFactory, o: dict, context_mode: str
+    factory: PolicyFactory, o: dict, context_mode: str, schedule: str = "rtc"
 ) -> tuple[rtc.RTCConfig, periodic.PeriodicConfig]:
     """Return the junction and the periodic settings of a real-time session.
+
+    ``schedule`` is the schedule of the session: ``rtc``, or
+    ``periodic_chunked``, which takes the periodic settings only. The error
+    messages name it.
 
     Real-time chunking serves the observed context of every rig. The reach
     clamp is the YAM model (``RigWire.reach_clamp``): the other
@@ -1030,14 +1044,16 @@ def _rtc_session(
         )
     if context_mode != "observed":
         raise ValueError(
-            "schedule=rtc serves the observed context (context_mode=observed and "
-            "max_context_chunks >= 1)"
+            f"schedule={schedule} serves the observed context "
+            "(context_mode=observed and max_context_chunks >= 1)"
         )
     eh = o.get("exec_horizon", factory.defaults["exec_horizon"])
     if eh is not None and int(eh) < robot_io.ACTION_CHUNK:
+        # rtc_stride is a setting of schedule=rtc only: periodic_chunked refuses it.
+        hint = " rtc_stride sets the rows between calls." if schedule == "rtc" else ""
         raise ValueError(
-            f"schedule=rtc serves the whole chunk: exec_horizon={eh} is below "
-            f"{robot_io.ACTION_CHUNK}. rtc_stride sets the rows between calls."
+            f"schedule={schedule} serves the whole chunk: exec_horizon={eh} is "
+            f"below {robot_io.ACTION_CHUNK}.{hint}"
         )
     base = rtc.RTCConfig()
     grip = str(o.get("rtc_grip", base.grip)).strip().lower()

@@ -1338,6 +1338,54 @@ def test_a_periodic_chunked_session_refuses_the_junction_settings() -> None:
         _factory()({"schedule": "periodic_chunked", "rtc_stride": 8})
 
 
+@pytest.mark.parametrize("schedule", ["periodic_chunked", "rtc"])
+@pytest.mark.parametrize(
+    "setting",
+    [{"exec_horizon": 12}, {"context_mode": "stateless"}, {"max_context_chunks": 0}],
+)
+def test_a_refused_periodic_session_is_told_its_own_schedule(
+    schedule: str, setting: dict
+) -> None:
+    """An explicit periodic schedule with a setting that only the chunked call
+    serves is refused. The message names the schedule that the session asked
+    for, and only schedule=rtc is pointed at rtc_stride, which
+    periodic_chunked refuses."""
+    with pytest.raises(ValueError) as refused:
+        _factory()({"schedule": schedule, **setting})
+    message = str(refused.value)
+    other = "rtc" if schedule == "periodic_chunked" else "periodic_chunked"
+    assert f"schedule={schedule} serves" in message
+    assert f"schedule={other}" not in message
+    assert ("rtc_stride" in message) == (
+        schedule == "rtc" and "exec_horizon" in setting
+    )
+
+
+@pytest.mark.parametrize(
+    ("setting", "hint"),
+    [
+        ({"sample_fps": 30}, "add schedule=periodic_chunked or schedule=rtc"),
+        ({"max_in_flight": 4}, "add schedule=periodic_chunked or schedule=rtc"),
+        ({"precompute": "on"}, "add schedule=periodic_chunked or schedule=rtc"),
+        ({"rtc_stride": 8}, "add schedule=rtc to use them"),
+        ({"rtc_stride": 8, "sample_fps": 30}, "add schedule=rtc to use them"),
+    ],
+)
+def test_a_chunked_session_is_told_which_schedules_take_a_setting(
+    setting: dict, hint: str
+) -> None:
+    """The chunked call refuses the settings of the periodic flow. The message
+    names the schedules that take them: both periodic schedules take the
+    sampling settings and the precompute, only schedule=rtc the junction."""
+    factory = _factory()
+    with pytest.raises(ValueError, match=hint):
+        factory({"schedule": "chunked", **setting})
+    for schedule in ("periodic_chunked", "rtc"):
+        takes = not (schedule == "periodic_chunked" and "rtc_stride" in setting)
+        if takes:
+            assert factory({"schedule": schedule, **setting}).schedule == schedule
+
+
 def test_a_periodic_chunked_session_predicts_at_each_chunk_end() -> None:
     """Each chunk starts when its answer is read: the next prediction is the
     chunk (21 rows for the cold start, then 24; one sample per row at 15 Hz)
