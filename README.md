@@ -824,18 +824,20 @@ python scripts/benchmark_inference.py --timing total --out outputs/bench_optimiz
 python scripts/benchmark_inference.py --no-optimizations --timing total --out outputs/bench_unoptimized
 ```
 
-`--no-optimizations` disables only fused RoPE, device-table caching, encoder
-context caching, action-expert overlap and VAE encode deduplication. It leaves
-other fusions and action-expert CUDA Graphs as configured. It does not restore
+`--no-optimizations` disables fused RoPE, device-table caching, encoder
+context caching, action-expert overlap, VAE encode deduplication and the CUDA
+Graphs: the action-expert graphs, the NVFP4 MoE graphs and the VAE encode
+graphs (`configure_optimizations` in `scripts/benchmark_inference.py`). It
+leaves other fusions as configured. It does not restore
 the unoptimized code. A before/after comparison needs separate source checkouts
 with the same weights, settings, inputs, seeds and packages.
 
-The five optimizations described in "Execution" are enabled by default.
+These eight optimizations are enabled by default.
 `--no-optimizations` disables them for every benchmark session.
 The flag applies only to the benchmark process. Library defaults and saved
 inference configurations stay enabled.
-`summary.json` records the five option values. The profiler
-times direct encoder and decoder calls when expert overlap is enabled.
+`summary.json` records the eight option values (`optimization_options`). The
+profiler times direct encoder and decoder calls when expert overlap is enabled.
 Stage synchronization can reduce overlap. These timings include profiling overhead.
 Use `--timing total` to measure latency with synchronization only at call
 boundaries. This mode preserves expert overlap and omits per-stage timings.
