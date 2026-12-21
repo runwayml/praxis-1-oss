@@ -569,4 +569,7 @@ def serve(app: FastAPI, host: str = "127.0.0.1", port: int = 8000) -> None:
         ws_ping_interval=120.0,
         ws_ping_timeout=300.0,
         ws_max_size=256 * 1024 * 1024,
+        # No permessage-deflate: the 0.9 MB request frames cost about 23 ms to
+        # deflate on the client and to inflate here (measured 23.0 ms vs 0.4 ms).
+        ws_per_message_deflate=False,
     )

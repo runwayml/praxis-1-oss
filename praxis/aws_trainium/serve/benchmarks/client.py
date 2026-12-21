@@ -63,7 +63,9 @@ def _handshake(ws) -> dict:
 def chunked(url: str, sessions: int, calls: int, prompt: str) -> None:
     """Run ``sessions`` chunked sessions of ``calls`` calls each."""
     for s in range(sessions):
-        with connect(url + f"?schedule=chunked&sample_seed={s}", max_size=2**25) as ws:
+        with connect(
+            url + f"?schedule=chunked&sample_seed={s}", max_size=2**25, compression=None
+        ) as ws:
             _handshake(ws)
             for step in range(calls):
                 obs = bimanual.warmup_obs(step)
@@ -107,7 +109,9 @@ def periodic_chunked(
 ) -> None:
     """Run ``sessions`` periodic_chunked sessions of ``samples`` samples each."""
     for s in range(sessions):
-        with connect(url + f"?sample_seed={s}{query}", max_size=2**25) as ws:
+        with connect(
+            url + f"?sample_seed={s}{query}", max_size=2**25, compression=None
+        ) as ws:
             sid = _handshake(ws)["session_id"]
             last: tuple[int, float] | None = None
             start = time.monotonic()
