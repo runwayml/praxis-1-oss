@@ -104,7 +104,7 @@ def test_the_chart_of_a_hit(tmp_path) -> None:
     ]
     path = tmp_path / "client.jsonl"
     path.write_text("\n".join(json.dumps(ln) for ln in lines) + "\n")
-    mine, target, prev = timeline.pick(timeline.load(path), None, None)
+    _mine, target, prev = timeline.pick(timeline.load(path), None, None)
     assert (target["sample"], prev["sample"]) == (52, 25)
     pytest.importorskip("matplotlib")
     out = tmp_path / "chart.png"

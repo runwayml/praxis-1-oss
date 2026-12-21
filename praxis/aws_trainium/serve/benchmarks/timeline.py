@@ -12,10 +12,13 @@ The chart has one row per lane:
   previous prediction to the send of the prediction sample (the pose of the
   end of the chunk), the stall until the answer, then the next chunk.
 - ``client``: the encode of each request and its round trip.
-- ``server``: the event loop (decode, queue, reply).
-- ``infer``: the inference thread (precompute, policy call, worker calls).
-  Nested spans go on sub-rows.
-- ``neuron``: the operations of the rank 0 worker and their phases.
+- ``infer``: the inference thread of the host, as host compute and host wait.
+- ``neuron``: the rank 0 worker (the device side), as the passes of ``NEURON``.
+
+The spans of a lane nest (a call holds its prepare, a prepare its waits). The
+``infer`` and ``neuron`` rows show, at each instant, the phase of the
+innermost span (:func:`flatten`). The ``server`` spans (the event loop, under
+1 ms each) are not drawn.
 
 The vertical lines are the samples of the client, one per 15 Hz tick. The
 top panel shows the whole chunk cycle, the bottom panel the last ticks
@@ -31,24 +34,75 @@ Usage (matplotlib is not a dependency of praxis)::
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
-#: The span categories, their fill and their legend label. Slots 1 to 3 of
-#: the validated categorical palette, gray for the host and the waits.
+#: The fill and the legend label of each kind of slice. Slots 1, 2 and 4 of the
+#: validated categorical palette for the three models of the Neuron devices.
 CATEGORIES = {
-    "vae": ("#257de0", "VAE encode"),
-    "trunk": ("#f47230", "video trunk (E0, D0, E1)"),
-    "expert": ("#00b894", "action expert (K/V, A0, A1)"),
-    "host": ("#8c8c8c", "host compute"),
-    "wait": ("#e7e7e7", "wait / round trip"),
+    "vae": ("#257de0", "VAE Encoder"),
+    "trunk": ("#f47230", "Video Backbone"),
+    "expert": ("#8e5bd8", "Action Expert"),
+    "wait": ("#e3e3e3", "Host wait"),
+    "host": ("#5c5c5c", "Host compute"),
+    "exec": ("#2ca25f", "Robot execution"),
+    "stall": ("#dc3c3d", "Robot stall"),
 }
-EXEC_COLOR = "#d6d6d6"
-STALL_COLOR = "#dc3c3d"
 INK, INK2, GRID = "#191919", "#666666", "#e7e7e7"
 LANES = ("robot", "client", "server", "infer", "neuron")
+#: The lanes that the chart draws, and their titles.
+ROWS = {
+    "robot": "Robot",
+    "client": "Robot-side client",
+    "infer": "Inference server",
+    "neuron": "Trainium devices",
+}
 ROW_H = 0.8
+
+#: The slices of the ``neuron`` row: category, label, short label. The fill
+#: tells the model, so the VAE and the rest of an op carry no label.
+NEURON: dict[str, tuple[str, str, str]] = {
+    "vae": ("vae", "", ""),
+    "host": ("host", "", ""),
+    "E0": ("trunk", "Enc. (step 0)", "E0"),
+    "D0": ("trunk", "Dec. (step 0)", "D0"),
+    "E1": ("trunk", "Enc. (step 1)", "E1"),
+    "trunk": ("trunk", "", ""),
+    "kv": ("expert", "Cross K/V", "K/V"),
+    "A0": ("expert", "Step 0", "A0"),
+    "A1": ("expert", "Step 1", "A1"),
+    "act": ("expert", "", ""),
+}
+
+
+def phase_of(lane: str, chain: list[str]) -> str:
+    """Return the slice of an instant from its spans, outermost first.
+
+    The ``neuron`` row keeps the passes of :data:`NEURON`. The host rows keep
+    two kinds, ``host`` (compute) and ``wait``, so that the work and the waits
+    of the host merge into contiguous slices.
+    """
+    inner = chain[-1]
+    if lane == "neuron":
+        op = chain[0]
+        if inner in ("E0", "D0", "E1", "A0", "A1"):
+            return inner
+        if inner in ("receive", "unpack", "noise"):
+            return "host"  # the worker's CPU: the request and the seeded noise
+        if inner == "expert_kv":
+            return "kv"
+        if inner in ("expert_steps", "finish"):
+            return "act"
+        if op == "encode" or op.startswith("stream_") or inner.startswith("vae"):
+            return "vae"
+        return "trunk"  # the rest of a plan or a sample op
+    if lane == "client":
+        return "wait" if inner == "round trip" else "host"
+    if "window latent" in chain or inner.startswith(("wait ", "call ")):
+        return "wait"
+    return "host"
 
 
 def category(name: str, lane: str = "") -> str:
@@ -130,6 +184,73 @@ def stack(spans: list[Span]) -> int:
     return depth
 
 
+def flatten(spans: list[Span], lane: str) -> list[Span]:
+    """Return one row of phases: at each instant the phase of the innermost span.
+
+    Adjacent pieces of the same phase merge. Instants that no span covers
+    stay empty.
+    """
+    if not spans:
+        return []
+    stack(spans)
+    cuts = sorted({t for sp in spans for t in (sp.t0, sp.t1)})
+    out: list[Span] = []
+    for a, b in itertools.pairwise(cuts):
+        m = (a + b) / 2
+        cover = sorted(
+            (sp for sp in spans if sp.t0 <= m < sp.t1), key=lambda x: x.level
+        )
+        if not cover:
+            continue
+        name = phase_of(lane, [sp.name for sp in cover])
+        if out and out[-1].name == name and abs(out[-1].t1 - a) < 1e-7:
+            out[-1].t1 = b
+        else:
+            out.append(Span(name, lane, a, b))
+    return out
+
+
+def _color(sp: Span) -> str:
+    if sp.lane == "robot":
+        return CATEGORIES["stall" if sp.name == "stall" else "exec"][0]
+    if sp.lane == "neuron":
+        return CATEGORIES[NEURON[sp.name][0]][0]
+    return CATEGORIES[sp.name][0]
+
+
+def _duration(seconds: float) -> str:
+    return f"{seconds:.1f} s" if seconds >= 1 else f"{seconds * 1e3:.0f} ms"
+
+
+def _label(sp: Span, width_px: float) -> str:
+    """Return the text of a slice that fits ``width_px``; robot and Neuron slices only."""
+    if sp.lane == "robot":
+        name = "Stall" if sp.name == "stall" else "Execution"
+        texts = [f"{name} ({_duration(sp.t1 - sp.t0)})", name] if sp.level else [name]
+    elif sp.lane == "neuron":
+        texts = [t for t in NEURON[sp.name][1:] if t]
+    else:
+        return ""
+    for text in texts:
+        if len(text) * 5.2 + 6 < width_px:
+            return text
+    return ""
+
+
+def _arrow(ax, a: float, b: float, text: str) -> None:
+    """Draw a double arrow from ``a`` to ``b`` ms above the robot row, with ``text``."""
+    ax.annotate(
+        "",
+        xy=(b, -0.3),
+        xytext=(a, -0.3),
+        arrowprops=dict(arrowstyle="<->", color=INK2, lw=1, shrinkA=0, shrinkB=0),
+        annotation_clip=False,
+    )
+    ax.text(
+        (a + b) / 2, -0.45, text, ha="center", va="bottom", fontsize=7.5, color=INK2
+    )
+
+
 def draw(lines: list[dict], target: dict, prev: dict | None, out: Path) -> None:
     import matplotlib
 
@@ -139,48 +260,53 @@ def draw(lines: list[dict], target: dict, prev: dict | None, out: Path) -> None:
 
     zero = target["t_send"]
     exec_start = prev["t_recv"] if prev else target["t_send"] - 1.6
-    stall = (target["t_recv"] - target["t_send"]) * 1e3
+    nxt = [ln for ln in lines if ln.get("rows") and ln["sample"] > target["sample"]]
+    exec_end = nxt[0]["t_send"] if nxt else None
     spans = [sp for sp in spans_of(lines) if sp.t1 >= exec_start - 0.2]
-    spans.append(Span("execution", "robot", exec_start, target["t_send"]))
-    spans.append(Span("stall", "robot", target["t_send"], target["t_recv"]))
-    spans.append(Span("execution", "robot", target["t_recv"], target["t_recv"] + 1.6))
-
-    # The rows: one per level of each lane, the lanes from top to bottom.
-    rows: dict[tuple[str, int], float] = {}
-    labels: list[tuple[float, str]] = []
-    y = 0.0
-    for lane in LANES:
-        mine = [sp for sp in spans if sp.lane == lane]
-        depth = stack(mine) if lane in ("infer", "neuron") else 1
-        if lane not in ("infer", "neuron"):
-            for sp in mine:
-                sp.level = 0
-        labels.append((y + (depth - 1) / 2, lane))
-        for level in range(max(depth, 1)):
-            rows[(lane, level)] = y
-            y += 1
-        y += 0.4
-    ticks = [(ln["t_send"] - zero) * 1e3 for ln in lines]
-
-    windows = [
-        ((exec_start - zero) * 1e3 - 60, (target["t_recv"] - zero) * 1e3 + 250),
-        (-4 * 1e3 / 15, (target["t_recv"] - zero) * 1e3 + 40),
+    # The level of a robot slice is 1 when its duration is known.
+    robot = [
+        Span("execution", "robot", exec_start, target["t_send"], level=int(bool(prev))),
+        Span("stall", "robot", target["t_send"], target["t_recv"], level=1),
+        Span(
+            "execution",
+            "robot",
+            target["t_recv"],
+            exec_end or target["t_recv"] + 1.6,
+            level=int(exec_end is not None),
+        ),
     ]
-    fig, axes = plt.subplots(2, 1, figsize=(16, 2.2 + 0.32 * y * 2), dpi=150)
-    for ax, (x0, x1) in zip(axes, windows, strict=True):
+    if prev is not None:
+        # The stall of the previous prediction, at the left edge of the chart.
+        robot.append(Span("stall", "robot", prev["t_send"], prev["t_recv"], level=1))
+
+    # One row per lane: the robot slices, then the slices of each other lane.
+    flat = robot
+    for lane in ("client", "infer", "neuron"):
+        flat += flatten([sp for sp in spans if sp.lane == lane], lane)
+    rows = {lane: i * 1.4 for i, lane in enumerate(ROWS)}
+    y = 1.4 * len(ROWS)
+    ticks = sorted((ln["t_send"] - zero) * 1e3 for ln in lines)
+    last_tick = max((t for t in ticks if t < -1e-3), default=None)
+
+    stall_ms = (target["t_recv"] - zero) * 1e3
+    windows = [
+        ((exec_start - zero) * 1e3 - 60, stall_ms + 250),
+        (-4 * 1e3 / 15, stall_ms + 40),
+    ]
+    width_in = 16
+    fig, axes = plt.subplots(2, 1, figsize=(width_in, 3.4 + 0.45 * y * 2), dpi=150)
+    for k, (ax, (x0, x1)) in enumerate(zip(axes, windows, strict=True)):
         span_ms = x1 - x0
+        px_per_ms = width_in * 150 * 0.9 / span_ms
         for t in ticks:
             if x0 <= t <= x1:
                 ax.axvline(t, color=GRID, lw=0.8, zorder=0)
-        for sp in spans:
+        for sp in flat:
             a, b = (sp.t0 - zero) * 1e3, (sp.t1 - zero) * 1e3
             if b < x0 or a > x1:
                 continue
-            yy = rows[(sp.lane, sp.level)]
-            if sp.lane == "robot":
-                color = STALL_COLOR if sp.name == "stall" else EXEC_COLOR
-            else:
-                color = CATEGORIES[category(sp.name, sp.lane)][0]
+            yy = rows[sp.lane]
+            color = _color(sp)
             ax.broken_barh(
                 [(a, max(b - a, span_ms * 0.0008))],
                 (yy, ROW_H),
@@ -189,49 +315,60 @@ def draw(lines: list[dict], target: dict, prev: dict | None, out: Path) -> None:
                 linewidth=0.6,
                 zorder=2,
             )
-            if b - a > span_ms * 0.035:
-                text = sp.name if sp.name != "stall" else f"stall {stall:.0f} ms"
-                if b - a < span_ms * 0.07:
-                    text = text[:6]
-                dark = color in (EXEC_COLOR, CATEGORIES["wait"][0])
+            lo, hi = max(a, x0), min(b, x1)
+            text = _label(sp, (hi - lo) * px_per_ms)
+            if text:
                 ax.text(
-                    (max(a, x0) + min(b, x1)) / 2,
+                    (lo + hi) / 2,
                     yy + ROW_H / 2,
                     text,
                     ha="center",
                     va="center",
-                    fontsize=6.5,
-                    color=INK if dark else "white",
+                    fontsize=7,
+                    color=INK if color == CATEGORIES["wait"][0] else "white",
                     clip_on=True,
                     zorder=3,
                 )
+        top = -0.4
+        if k == 0 and prev is not None:
+            # The previous chunk: one action per 15 Hz tick, up to the prediction.
+            top = -1.0
+            _arrow(
+                ax,
+                (exec_start - zero) * 1e3,
+                0,
+                f"{prev['rows']} robot action execution ticks",
+            )
+        if k == 1 and last_tick is not None and last_tick > x0:
+            # The robot runs the last action of the chunk from the last tick
+            # to the send of the end-of-execution pose.
+            top = -1.0
+            _arrow(
+                ax, last_tick, 0, f"Execution of the last action ({-last_tick:.0f} ms)"
+            )
         ax.set_xlim(x0, x1)
-        ax.set_ylim(y, -0.4)
-        ax.set_yticks([c + ROW_H / 2 for c, _ in labels], [n for _, n in labels])
+        ax.set_ylim(y, top)
+        ax.set_yticks([c + ROW_H / 2 for c in rows.values()], list(ROWS.values()))
         ax.tick_params(axis="y", length=0, labelcolor=INK2)
         ax.tick_params(axis="x", colors=INK2, labelsize=8)
         for side in ("top", "right", "left"):
             ax.spines[side].set_visible(False)
         ax.spines["bottom"].set_color(GRID)
-        ax.set_xlabel("ms from the send of the prediction sample", color=INK2)
-    axes[1].set_title("zoom: the last ticks and the stall", color=INK2, fontsize=9)
-    t = target.get("timing") or {}
-    axes[0].set_title(
-        f"session {target['session']}, prediction at sample {target['sample']} "
-        f"(plan {target.get('rtc_plan')}): stall {stall:.0f} ms (client round trip), "
-        f"served {t.get('served_ms')} ms, plan {target.get('plan_ms')} ms. "
-        "Vertical lines: client samples (15 Hz)",
+        ax.set_xlabel("ms from the send of the end-of-execution pose", color=INK2)
+    axes[1].set_title(
+        "Zoom on the last ticks of the previous execution and the stall",
+        color=INK2,
+        fontsize=9,
+    )
+    fig.suptitle(
+        "Robot streaming pipeline (15 Hz control frequency) on Trainium "
+        "(trn3.48xlarge) (model parallelism degree = 8)",
         color=INK,
-        fontsize=10,
-        loc="left",
+        fontsize=12,
     )
     handles = [Patch(color=c, label=label) for c, label in CATEGORIES.values()]
-    handles += [
-        Patch(color=EXEC_COLOR, label="robot: chunk execution"),
-        Patch(color=STALL_COLOR, label="robot: stall"),
-    ]
     fig.legend(handles=handles, loc="lower center", ncol=7, frameon=False, fontsize=8)
-    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig.tight_layout(rect=(0, 0.03, 1, 0.97))
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out)
 
