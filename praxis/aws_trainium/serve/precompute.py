@@ -286,18 +286,28 @@ class NextWindow:
 
     def _plan(self, obs: dict, when: str) -> None:
         memo = self.session.memo
-        assert memo is not None and self._encode is not None
+        encode = self._encode
+        assert memo is not None and encode is not None
         assert self._anchor is not None
         with trace.span("window latent"):
-            latent = self._encode.latent()
-        memo.put(torch.cat(self._frames, dim=2), latent)
-        self._frames = []
-        self._encode = None
+            latent = encode.latent()
         n = self.session.state.stream.lat_per_chunk
         cleans = [latent.narrow(-3, k * n, n).contiguous() for k in range(self._depth)]
+        # The workers keep the window latents: the plan refers to them by key.
+        kept = getattr(encode, "window", None)
+        window = None if kept is None else (kept[0], kept[1], n)
+        frames, self._frames = self._frames, []
+        self._encode = None
         state = self.session.state
+        # The plan goes to the workers first; the host bookkeeping runs after it.
         with trace.span("plan"):
             self.session.plan(
-                self._anchor, cleans, prompt_of(obs, state.prompt), self.skip_last_video
+                self._anchor,
+                cleans,
+                prompt_of(obs, state.prompt),
+                self.skip_last_video,
+                window=window,
             )
+        with trace.span("bookkeeping"):
+            memo.put(torch.cat(frames, dim=2), latent)
         self.planned = when

@@ -53,7 +53,6 @@ each phase, each one after a device synchronization:
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import time
@@ -103,31 +102,10 @@ def configure_features(geometry: dict, features: dict | None = None) -> None:
     validate_configuration()
 
 
-def request_digest(request: dict) -> str:
-    """Return the SHA256 that binds a prepared plan to the inputs of its call."""
-    import torch
-
-    h = hashlib.sha256()
-    for name in (
-        "text",
-        "text_mask",
-        "video_noise",
-        "action_noise",
-        *[f"ref{i}" for i in range(4)],
-    ):
-        value = request.get(name)
-        if isinstance(value, torch.Tensor):
-            h.update(name.encode())
-            h.update(value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
-    h.update(
-        str((request.get("session"), request.get("call"), request.get("seed"))).encode()
-    )
-    return h.hexdigest()
-
-
-def main(rank: int, connection, config: dict, frame_buffer) -> None:
+def main(rank: int, connection, config: dict, frame_buffer, staging_buffer) -> None:
     """Worker entry point (a spawned process)."""
     from praxis.aws_trainium.environment import apply_worker_environment
+    from praxis.aws_trainium.request import unstage, with_noise, with_window
 
     apply_worker_environment(Path(config["cache"]), config["platform_target"])
     # Tracing opens the pseudo file names of generated code ("<unknown>")
@@ -261,6 +239,7 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
         frames_all = torch.frombuffer(frame_buffer, dtype=torch.uint8).reshape(
             MAX_FRAMES, *FRAME_SHAPE
         )
+        staging_all = torch.frombuffer(staging_buffer, dtype=torch.uint8)
         connection.send(
             dict(
                 kind="ready",
@@ -295,6 +274,10 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
             return latents
 
         streams: dict[int, PolicyVAEStream] = {}
+        # The window latents of the last streamed encodes, on the device, by key
+        # (stream_complete keeps them; a plan that refers to a key takes them).
+        kept: dict[int, torch.Tensor] = {}
+        kept_windows = 4
 
         def end_stream(key: int) -> None:
             stream = streams.pop(key, None)
@@ -344,6 +327,9 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
             vae_cursor[0] = stream.encoded_frames
             latents = stream.complete(frames_all[:1].clone())
             sync()
+            kept[key] = latents
+            while len(kept) > kept_windows:
+                kept.pop(next(iter(kept)))
             return latents
 
         timed = os.environ.get(PHASE_TIMING_ENV) == "1"
@@ -438,6 +424,13 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
             d = depth_of(request)
             drop_held(d)
             model = models[d]
+            request = with_window(request, kept)
+            t_noise = time.monotonic()
+            request = with_noise(request)
+            if tracing:
+                op_events.append(
+                    trace.span_dict("noise", "neuron", t_noise, time.monotonic())
+                )
             references = [request["ref0"], *[request[f"ref{i + 1}"] for i in range(d)]]
             t = time.monotonic()
             plan = prepare(
@@ -511,6 +504,18 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
             value = None
             op_events.clear()
             pass_counts.clear()
+            if tracing and "sent" in request:
+                # From the send of the request to its receipt, the unpickle included.
+                op_events.append(
+                    trace.span_dict("receive", "neuron", request["sent"], started)
+                )
+            if "staged" in request:
+                t_unpack = time.monotonic()
+                request.update(unstage(staging_all, request.pop("staged")))
+                if tracing:
+                    op_events.append(
+                        trace.span_dict("unpack", "neuron", t_unpack, time.monotonic())
+                    )
             if op == "encode":
                 value = encode(request)
             elif op == "sample":

@@ -12,6 +12,8 @@ Each answered call prints one JSON line:
 
 - ``chunked``: ``round_trip_ms`` (client side), ``policy_ms`` (the server's
   time in the policy) and ``request_mb``.
+- both: ``result_sha``, the sha256 of the answer's command rows (msgpack of
+  ``praxis.serve.wire``), to check that a change keeps the output bits.
 - ``periodic_chunked``: ``round_trip_ms``, ``timing`` (the server's
   ``served_ms`` from the receipt of the prediction sample to the answer, and
   its parts), ``rtc_plan`` (``hit``, ``late``, ``miss``, ``stale`` or
@@ -35,6 +37,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 
@@ -45,6 +48,13 @@ from praxis.serve import periodic, wire
 
 PROMPT = "Pick up the pen from the center of the table, then place the pen in the bag"
 SAMPLE_FPS = 15.0
+
+
+def result_sha(rows) -> str | None:
+    """Return the sha256 of the command rows of an answer (None without rows)."""
+    if rows is None:
+        return None
+    return hashlib.sha256(wire.serialise({"rows": rows})).hexdigest()[:16]
 
 
 def _recv(ws) -> dict:
@@ -89,6 +99,7 @@ def chunked(url: str, sessions: int, calls: int, prompt: str) -> None:
                             round_trip_ms=round(dt, 1),
                             policy_ms=st.get("policy_ms"),
                             request_mb=round(len(data) / 2**20, 2),
+                            result_sha=result_sha(answer["result"]),
                             t_send=round(t0, 6),
                             t_recv=round(t1, 6),
                         )
@@ -159,6 +170,7 @@ def periodic_chunked(
                     timing=answer.get("timing"),
                     rtc_plan=st.get("rtc_plan"),
                     plan_ms=st.get("rtc_plan_gpu_ms"),
+                    result_sha=result_sha(answer["result"]),
                     t_send=round(t0, 6),
                     t_recv=round(t1, 6),
                 )

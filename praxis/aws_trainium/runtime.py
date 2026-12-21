@@ -34,11 +34,16 @@ from torch import Tensor
 from praxis.aws_trainium import trace
 from praxis.aws_trainium import worker as worker_module
 from praxis.aws_trainium.model.contract import POLICY_WORKERS
+from praxis.aws_trainium.request import request_digest, stage
 
 logger = logging.getLogger(__name__)
 
 WORKERS = POLICY_WORKERS
 FRAME_BYTES = worker_module.MAX_FRAMES * 3 * 256 * 1248
+#: The shared buffer of the tensors of one request (text, anchor and clean
+#: latents, proprio): one copy for the 8 workers. A request that does not fit
+#: is pickled to each worker instead (:meth:`WorkerGroup._envelope`).
+STAGING_BYTES = 64 * 1024 * 1024
 STARTUP_TIMEOUT_S = 3600
 #: The first call of each shape compiles its graphs (minutes on a cold cache).
 CALL_TIMEOUT_S = 3600
@@ -64,6 +69,8 @@ class WorkerGroup:
         self._frames_view = torch.frombuffer(self.frames, dtype=torch.uint8).reshape(
             worker_module.MAX_FRAMES, *worker_module.FRAME_SHAPE
         )
+        self.staging = ctx.RawArray("B", STAGING_BYTES)
+        self._staging_view = torch.frombuffer(self.staging, dtype=torch.uint8)
         cache = Path(config["cache"])
         cache.mkdir(parents=True, exist_ok=True)
         tag = "-".join(str(d) for d in self.depths)
@@ -89,7 +96,7 @@ class WorkerGroup:
             parent, child = ctx.Pipe()
             process = ctx.Process(
                 target=worker_module.main,
-                args=(rank, child, self.config, self.frames),
+                args=(rank, child, self.config, self.frames, self.staging),
                 name=f"praxis-trn-d{tag}-r{rank}",
                 daemon=True,
             )
@@ -138,6 +145,22 @@ class WorkerGroup:
         self.ready = self._collect("ready", timeout=timeout)
         return self.ready
 
+    def _envelope(self, op: str, payload: dict) -> dict:
+        """Return the request of ``op``: its tensors in the staging buffer, the rest pickled.
+
+        Called after :meth:`wait`, so the workers have finished the previous
+        operation and no longer read the buffer.
+        """
+        tensors = {k: v for k, v in payload.items() if isinstance(v, Tensor)}
+        rest = {k: v for k, v in payload.items() if not isinstance(v, Tensor)}
+        if tensors:
+            layout = stage(self._staging_view, tensors)
+            if layout is None:
+                rest.update(tensors)
+            else:
+                rest["staged"] = layout
+        return dict(op=op, id=self._ids, **rest)
+
     def submit(self, op: str, **payload) -> int:
         """Send one operation to all 8 workers without waiting; return its id.
 
@@ -147,7 +170,8 @@ class WorkerGroup:
             self.wait()
             t0 = time.monotonic()
             self._ids += 1
-            request = dict(op=op, id=self._ids, **payload)
+            request = self._envelope(op, payload)
+            request["sent"] = time.monotonic()
             for conn in self.connections:
                 conn.send(request)
             self._pending = (self._ids, time.monotonic(), op)
@@ -180,7 +204,8 @@ class WorkerGroup:
             self.wait()
             t0 = time.monotonic()
             self._ids += 1
-            request = dict(op=op, id=self._ids, **payload)
+            request = self._envelope(op, payload)
+            request["sent"] = time.monotonic()
             for conn in self.connections:
                 conn.send(request)
             results = self._collect("result", self._ids)
@@ -331,6 +356,16 @@ class NeuronEngine:
         self.timings["encode_ms"] = seconds * 1e3
         return latents
 
+    def holds_window(self, window: tuple[int, int, int], depth: int) -> bool:
+        """True if the workers of ``depth`` hold the window latents of ``window`` (key, total, lat).
+
+        The window latents stay on the group that encoded them (:meth:`stream_complete`),
+        so only that group can take a plan that refers to them by key.
+        """
+        _key, total, _ = window
+        group = self.groups.get(depth)
+        return group is not None and group is self._encode_group(total)
+
     def stream_key(self) -> int:
         """Return a new key for a streamed encode (:meth:`stream_ingest`)."""
         return next(self._stream_keys)
@@ -382,7 +417,7 @@ class NeuronEngine:
             raise ValueError(
                 f"No Neuron worker group serves depth {depth} (served: {self.depths})"
             )
-        request["digest"] = worker_module.request_digest(request)
+        request["digest"] = request_digest(request)
         actions, seconds = self.groups[depth].call("sample", depth=depth, **request)
         self.timings["sample_ms"] = seconds * 1e3
         self.timings.update(self.groups[depth].last_phases)
@@ -398,7 +433,7 @@ class NeuronEngine:
         """
         if depth not in self.groups:
             raise ValueError(f"No Neuron worker group serves depth {depth}")
-        request["digest"] = worker_module.request_digest(request)
+        request["digest"] = request_digest(request)
         self.groups[depth].submit("plan", depth=depth, **request)
         return request["digest"]
 

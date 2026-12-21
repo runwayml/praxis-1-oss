@@ -12,6 +12,7 @@ from praxis.aws_trainium.pipeline import (
     canvas_frames,
     check_neuron_sampler,
 )
+from praxis.aws_trainium.request import request_noise
 from praxis.aws_trainium.tests.fakes import FakeEngine, FakeText, yam_checkpoint
 from praxis.aws_trainium.text import pad_text
 from praxis.sampler import ACTION_SALT, VIDEO_SALT, seeded_normal
@@ -54,8 +55,11 @@ def test_sampler_inputs_are_the_praxis_noise_and_padded_text(pipe) -> None:
         kk = depth + 1
         noise_v = seeded_normal((1, 192, 6 * kk, 8, 39), seed, VIDEO_SALT)
         noise_a = seeded_normal((6 * kk, 80), seed, ACTION_SALT)
-        assert torch.equal(request["video_noise"], noise_v[:, :, -6:])
-        assert torch.equal(request["action_noise"], noise_a[-6:][None])
+        # The workers draw the noise from the request's seed (no noise is sent).
+        assert "video_noise" not in request and "action_noise" not in request
+        video, action = request_noise(request)
+        assert torch.equal(video, noise_v[:, :, -6:])
+        assert torch.equal(action, noise_a[-6:][None])
         assert request["text"].shape == (1, 64, 2048)
         assert request["text_valid_length"] == 6
         assert request["text_mask"].sum() == 6

@@ -8,6 +8,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from praxis.aws_trainium.request import with_noise, with_window
+
 ROOT = Path(__file__).resolve().parents[3]
 YAM_CONFIG = ROOT / "tests" / "data" / "praxis-1-yam.json"
 
@@ -37,6 +39,8 @@ class FakeEngine:
         self.streams: dict[int, list[torch.Tensor]] = {}
         self.stream_ops: list[tuple[str, int, int]] = []
         self._keys = 0
+        # The window latents the workers keep, by key (as worker.py ``kept``).
+        self.kept: dict[int, torch.Tensor] = {}
 
     def stream_key(self) -> int:
         self._keys += 1
@@ -64,7 +68,12 @@ class FakeEngine:
         if rows is None or sum(len(r) for r in rows) != total - 1:
             return None
         # One encode of the whole window: the bits of the workers' stream.
-        return FakeEngine.encode(self, torch.cat([*rows, frame], dim=0))
+        latent = FakeEngine.encode(self, torch.cat([*rows, frame], dim=0))
+        self.kept[key] = latent
+        return latent
+
+    def holds_window(self, window: tuple[int, int, int], depth: int) -> bool:
+        return window[0] in self.kept
 
     def stream_drop(self, key: int, total: int) -> None:
         self.stream_ops.append(("drop", key, 0))
@@ -89,6 +98,7 @@ class FakeEngine:
 
     def plan(self, depth: int, **request) -> str:
         assert depth in self.depths
+        request = with_window(dict(request, depth=depth), self.kept)
         self.held[depth] = request
         self.plans.append(dict(request, depth=depth))
         return f"{len(self.plans):064x}"
@@ -108,6 +118,8 @@ class FakeEngine:
         self.drops += 1
 
     def _actions(self, depth: int, request: dict) -> torch.Tensor:
+        # The workers draw the noise from the seed (request.with_noise).
+        request = with_noise(request)
         value = (
             request["ref0"].mean()
             + sum(request[f"ref{i + 1}"].mean() for i in range(depth))

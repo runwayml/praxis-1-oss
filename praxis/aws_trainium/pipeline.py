@@ -31,7 +31,9 @@ encode and the trunk of a prediction one row ahead of it, as the praxis
 server does; the prediction then runs only the expert steps.
 
 The noise is the praxis noise: :func:`praxis.sampler.seeded_normal` of the
-whole window, and the target chunk is its last 6 latents.
+whole window, and the target chunk is its last 6 latents. Each worker draws
+it from the seed (:func:`praxis.aws_trainium.request.request_noise`); the
+request does not carry it.
 """
 
 from __future__ import annotations
@@ -53,10 +55,7 @@ from praxis.aws_trainium.text import CPUTextEncoder, pad_text
 from praxis.checkpoint import model_variant
 from praxis.robot_io import NormStats, text_encoder_prompt
 from praxis.sampler import (
-    ACTION_SALT,
-    VIDEO_SALT,
     check_guidance,
-    seeded_normal,
     window_time_grid,
 )
 
@@ -216,10 +215,17 @@ class NeuronStreamEncode:
         self.rows: list[Tensor] = []
         self.lost = False
         self.closed = False
+        # True once the workers have kept the window latents under the key.
+        self.kept = False
 
     @property
     def done(self) -> bool:
         return len(self.rows) == self.n
+
+    @property
+    def window(self) -> tuple[int, int] | None:
+        """``(key, total)`` of the window latents the workers keep, or None."""
+        return (self.key, self.n) if self.kept else None
 
     def add(self, frame: Tensor) -> None:
         """Add the next row, a canvas clip ``(1, 3, 1, 256, 1248)``."""
@@ -242,6 +248,7 @@ class NeuronStreamEncode:
         if not self.lost:
             latent = self.engine.stream_complete(self.key, self.n, self.rows[-1])
             if latent is not None:
+                self.kept = True
                 return latent
             self.lost = True
         logger.warning(
@@ -278,17 +285,19 @@ class NeuronPolicy:
         self._lock = threading.Lock()
 
     def _request(
-        self, text: Tensor, anchor: Tensor, cleans: list[Tensor], seed: int, settings
+        self,
+        text: Tensor,
+        anchor: Tensor,
+        cleans: list[Tensor],
+        seed: int,
+        settings,
+        window: tuple[int, int, int] | None = None,
     ) -> tuple[int, dict]:
         """The Neuron inputs of one call, without the proprio: text, references, noise."""
         d = len(cleans)
         check_neuron_sampler(settings, d)
-        kk = d + 1
         lat = int(self.config["chunking"]["latents_per_chunk"])
         a_dim = int(self.config["action_expert"]["action_patch_dim"])
-        c, h, w = anchor.shape[1], anchor.shape[3], anchor.shape[4]
-        noise_v = seeded_normal((1, c, kk * lat, h, w), seed, VIDEO_SALT)
-        noise_a = seeded_normal((kk * lat, a_dim), seed, ACTION_SALT)
         padded, mask, length = pad_text(text.detach().cpu(), self.engine.text_capacity)
         mask_fields = dict(text_mask=mask, text_valid_length=length)
         if not getattr(self.engine, "padded_text", True):
@@ -299,16 +308,22 @@ class NeuronPolicy:
                 )
             mask_fields = dict(text_mask=None, text_valid_length=None)
         refs = {"ref0": anchor.detach().cpu().float().contiguous()}
-        for i, clean in enumerate(cleans):
-            refs[f"ref{i + 1}"] = clean.detach().cpu().float().contiguous()
+        if window is None:
+            for i, clean in enumerate(cleans):
+                refs[f"ref{i + 1}"] = clean.detach().cpu().float().contiguous()
+        else:
+            # The workers keep the window latents: they cut the cleans themselves.
+            key, total, lat = window
+            refs.update(latent_key=int(key), latent_total=int(total), latent_lat=int(lat))
         with self._lock:
             call = self._calls
             self._calls += 1
+        # The workers draw the noise from seed, lat and a_dim (request.request_noise).
         return d, dict(
             text=padded,
             **mask_fields,
-            video_noise=noise_v[:, :, -lat:].contiguous(),
-            action_noise=noise_a[-lat:][None].contiguous(),
+            lat=lat,
+            a_dim=a_dim,
             session="praxis-trainium",
             call=call,
             seed=int(seed),
@@ -354,6 +369,7 @@ class NeuronPolicy:
         seed: int,
         settings: SamplerSettings,
         skip_last_video: bool | None = None,
+        window: tuple[int, int, int] | None = None,
         **_ignored,
     ) -> TrunkPlan:
         """Start the trunk of a call ahead of it (:meth:`praxis.model.PraxisPolicy.plan_window_joint`).
@@ -361,7 +377,13 @@ class NeuronPolicy:
         The Neuron workers run both trunk steps and the expert cross K/V and
         keep the plan; the call returns before they finish.
         """
-        d, request = self._request(text, anchor, cleans, seed, settings)
+        d = len(cleans)
+        # A window the workers of this depth hold is referred to by key; the
+        # cleans stay in the TrunkPlan for the host's match check.
+        held = window is not None and self.engine.holds_window(window, d)
+        d, request = self._request(
+            text, anchor, cleans, seed, settings, window=window if held else None
+        )
         digest = self.engine.plan(d, **request)
         return TrunkPlan(
             policy=self,
@@ -669,6 +691,7 @@ class Session:
         cleans: list[Tensor],
         prompt: str,
         skip_last_video: bool | None = None,
+        window: tuple[int, int, int] | None = None,
     ) -> None:
         """Start the trunk of the next call now, on ``anchor`` and ``cleans``.
 
@@ -691,6 +714,7 @@ class Session:
             seed=self.seed + self.state.chunk_index,
             settings=self.sampler,
             skip_last_video=True,
+            window=window,
         )
 
     @torch.inference_mode()
