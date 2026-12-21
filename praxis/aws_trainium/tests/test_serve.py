@@ -398,8 +398,9 @@ def test_the_precompute_serves_the_same_rows(tmp_path) -> None:
 def test_the_window_is_streamed_on_the_samples_before_the_prediction(tmp_path) -> None:
     """Each window row goes to the workers on its own sample, before the
     prediction. The last row completes the window one row before the
-    prediction, with no encode of the whole window; the prediction encodes
-    one frame."""
+    prediction, with no encode of the whole window. The prediction encodes
+    nothing: the window and its anchor come from the precompute, and a call
+    with a window does not read its current frame."""
     _a, b, _ea, eb = _pair(tmp_path)
     _got, at, plans = _drive(b, 16.0, engine=eb)
     warm = [n for n, p in zip(at, plans, strict=True) if p == "hit"]
@@ -417,7 +418,7 @@ def test_the_window_is_streamed_on_the_samples_before_the_prediction(tmp_path) -
         assert len(ingests) == 20 and {rows for _, rows in ingests} == {1}, n
         assert samples == sorted(set(samples)) and samples[-1] < n - 1, n
         assert not [t for m, t in eb.encoded_at if m == n - 1 and t > 1], n
-        assert [t for m, t in eb.encoded_at if m == n] == [1]
+        assert not [t for m, t in eb.encoded_at if m == n], n
     assert not eb.streams
 
 

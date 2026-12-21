@@ -37,9 +37,10 @@ def test_session_follows_the_context(pipe) -> None:
         assert result.seed == 7 + step
     assert depths == [0, 1, 1]
     assert rows == [21, 24, 24]
-    # Depth 0 encodes the current frame; depth 1 encodes the current frame,
-    # the 21-frame window and the window's anchor frame (BimanualServeSession).
-    assert pipe.engine.encodes == [1, 1, 21, 1, 1, 21, 1]
+    # Depth 0 encodes the current frame, the anchor of a call without a window.
+    # Depth 1 encodes the 21-frame window and the window's anchor frame; no
+    # input reads its current frame, so it is not encoded (BimanualServeSession).
+    assert pipe.engine.encodes == [1, 21, 1, 21, 1]
 
 
 def test_sampler_inputs_are_the_praxis_noise_and_padded_text(pipe) -> None:
