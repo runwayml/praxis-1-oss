@@ -208,10 +208,38 @@ python -m praxis.serve.latency \
     --headers-file ~/.config/praxis/modal_headers.json --out outputs/latency.jsonl
 ```
 
-The client times the chunked schedule (its default `--query` holds
-`schedule=chunked`): a real-time session is periodic samples on protocol v2,
-which this client does not speak. The positronic client times a real-time
-session end to end.
+The client works against every rig. It reads the rig from the handshake
+(`embodiment`: DROID, YAM or so101) and sends that rig's views and state;
+`--embodiment` overrides it. The same call times the YAM server:
+
+```bash
+python -m praxis.serve.latency --url ws://<host>:8000/api/v1/session   # any rig
+```
+
+It times the chunked schedule by default (`--query` holds
+`schedule=chunked`). `--schedule rtc` (or `periodic_chunked`) times a
+real-time session on the periodic flow (protocol v2): the client sends one
+sample every 1/`sample_fps` s with its current frames and state, at most
+`max_in_flight` calls in flight, and reads the answers in order. The server
+answers None on most samples and predicts every `rtc_stride` rows, running the
+overlap precompute between the predictions (see "Precompute of the next
+prediction"). `--calls` is then the predictions of a session. The summary has
+the `first` and `later` predictions and the `samples` (the None answers, which
+queue behind a running prediction), and counts the `rtc_plan` of the
+predictions (`hit`: the trunk passes ran ahead of the call). Run it with
+`--precompute on` and with `--precompute off` to measure what the precompute
+saves:
+
+```bash
+python -m praxis.serve.latency --url ws://<host>:8000/api/v1/session \
+    --schedule rtc --precompute on --out outputs/latency_rtc_on.jsonl
+python -m praxis.serve.latency --url ws://<host>:8000/api/v1/session \
+    --schedule rtc --precompute off --out outputs/latency_rtc_off.jsonl
+```
+
+The client sends no plan with its samples, so the junction of `rtc` (the
+rebase onto the plan that the robot runs) joins to an empty plan. The
+Positronic client times a real-time session end to end.
 
 The headers file holds the proxy auth token:
 `{"Modal-Key": "<id>", "Modal-Secret": "<secret>"}`. Keep it outside the

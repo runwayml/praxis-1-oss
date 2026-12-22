@@ -187,3 +187,128 @@ def test_the_default_query_asks_for_the_chunked_schedule(
     with pytest.raises(SystemExit):
         latency.main(["--url", "ws://h:8000/api/v1/session"])
     assert seen == ["ws://h:8000/api/v1/session?sample_seed=0&schedule=chunked"]
+
+
+@pytest.mark.parametrize(
+    ("rig", "views", "state_key"),
+    [
+        ("single_arm", {"image.exterior", "image.wrist"}, "robot_state.ee_pose"),
+        ("bimanual", None, None),
+    ],
+)
+def test_the_observation_follows_the_rig(
+    rig: str, views: set[str] | None, state_key: str | None
+) -> None:
+    """Each rig sends its own views and state keys, and every view is a JPEG."""
+    from praxis.serve.policy import warmup_obs
+
+    raw = latency.raw_observation(1, 4, embodiment=rig)
+    expected = {k for k, v in warmup_obs(1, 4, rig).items() if v.ndim == 4}
+    assert set(latency.image_keys(raw)) == (views or expected)
+    assert len(expected) >= 2
+    decoded, stats = wire.deserialise_request(
+        wire.serialise(latency.encode_images(raw, 416, 234))
+    )
+    assert stats.codecs == {"jpeg"}
+    for key in expected:
+        assert decoded[key].shape[0] == 4 and decoded[key].shape[-1] == 3
+    if state_key:
+        assert decoded[state_key].shape == (4, 7)
+
+
+def test_the_rig_comes_from_the_handshake() -> None:
+    assert latency.rig_of({"embodiment": "yam_ee2"}) == "bimanual"
+    assert latency.rig_of({"embodiment": "franka_ee"}) == "single_arm"
+    assert latency.rig_of({"embodiment": "so101_joints"}) == "so101"
+    assert latency.rig_of({}) == "single_arm"
+    assert latency.rig_of({"embodiment": "yam_ee2"}, "single_arm") == "single_arm"
+    with pytest.raises(ValueError, match="unknown embodiment"):
+        latency.rig_of({}, "humanoid")
+
+
+def test_a_periodic_sample_is_the_current_frame_only() -> None:
+    sample = latency.sample_observation(3, embodiment="bimanual")
+    views = latency.image_keys(sample)
+    assert views and all(sample[k].shape[0] == 1 for k in views)
+    decoded, _ = wire.deserialise_request(
+        wire.serialise(latency.encode_images(sample, 416, 234, ndim=3))
+    )
+    for key in views:
+        assert decoded[key].ndim == 3 and decoded[key].shape[-1] == 3
+    stack = latency.raw_observation(3, 1, embodiment="bimanual")
+    states = [k for k in sample if k not in views and hasattr(stack[k], "ndim")]
+    assert states and all(sample[k].ndim == stack[k].ndim - 1 for k in states)
+
+
+def test_the_flags_set_the_query() -> None:
+    q = latency.build_query("sample_seed=0&schedule=chunked", "rtc", "off")
+    assert dict(item.split("=") for item in q.split("&")) == {
+        "sample_seed": "0",
+        "schedule": "rtc",
+        "precompute": "off",
+    }
+    assert latency.build_query("sample_seed=0", None, None) == "sample_seed=0"
+    assert latency.schedule_of("sample_seed=0") == "chunked"
+    assert latency.schedule_of(q) == "rtc"
+
+
+def test_the_summary_splits_predictions_and_samples() -> None:
+    records = [
+        {"kind": "call", "call": 0, "warmup": True, "round_trip_ms": 9000.0},
+        {"kind": "sample", "call": None, "warmup": True, "round_trip_ms": 8000.0},
+        {"kind": "call", "call": 0, "warmup": False, "round_trip_ms": 700.0},
+        {"kind": "call", "call": 1, "warmup": False, "round_trip_ms": 500.0},
+        {"kind": "sample", "call": None, "warmup": False, "round_trip_ms": 20.0},
+        {"kind": "skipped", "call": None, "warmup": False, "skipped": 2},
+    ]
+    records[3]["rtc_plan"] = "hit"
+    records[2]["rtc_plan"] = "none"
+    out = latency.summarize_calls(records)
+    assert out["first"]["round_trip_ms"]["p50"] == 700.0
+    assert out["later"]["round_trip_ms"]["p50"] == 500.0
+    assert out["samples"]["round_trip_ms"] == {
+        "n": 1,
+        "p50": 20.0,
+        "p90": 20.0,
+        "max": 20.0,
+    }
+    assert latency.plan_counts(records) == {"none": 1, "hit": 1}
+
+
+def test_a_chunked_session_is_refused_by_the_periodic_client(
+    server: tuple[str, InferenceServer],  # noqa: F811
+) -> None:
+    addr, _ = server
+    url = f"ws://{addr}/api/v1/session?schedule=chunked"
+    _, records = latency.run(
+        url, {}, sessions=1, calls=2, warmup_calls=0, periodic_schedule=True
+    )
+    assert "protocol v1" in records[-1]["error"]
+
+
+def test_a_periodic_run_against_a_local_server(
+    server: tuple[str, InferenceServer],  # noqa: F811
+) -> None:
+    """Predictions and None answers come back in order, with the plan state."""
+    addr, _ = server
+    url = f"ws://{addr}/api/v1/session?schedule=rtc&precompute=off&sample_seed=0"
+    meta, records = latency.run(
+        url, {}, sessions=1, calls=2, warmup_calls=1, periodic_schedule=True
+    )
+    assert "error" not in records[-1], records[-1]
+    calls = [r for r in records if r["kind"] == "call"]
+    samples = [r for r in records if r["kind"] == "sample"]
+    assert [r["call"] for r in calls] == [0, 1]
+    assert [r["warmup"] for r in calls] == [True, False]
+    assert all(r["rows"] > 0 for r in calls) and samples
+    assert all(r["rows"] == 0 for r in samples)
+    sent = [r["sample"] for r in records if "sample" in r]
+    assert sent == sorted(sent)
+    for r in calls:
+        assert r["round_trip_ms"] >= r["policy_ms"] >= 0.0
+        assert "rtc_plan" not in r  # precompute=off: the server reports no plan
+        assert "queued_ms" in r and "late_ms" in r
+    assert meta["embodiment"] == "franka_ee"
+    summary = latency.summarize_calls(records)
+    assert summary["later"]["round_trip_ms"]["n"] == 1
+    assert summary["samples"]["round_trip_ms"]["n"] > 0

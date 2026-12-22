@@ -1,0 +1,51 @@
+# praxis policy server settings for the bimanual YAM checkpoint on one trn2.3xlarge
+# (4 LNC2 cores): the BF16 checkpoint at TP/EP 4. The values of serve_yam.yaml otherwise.
+# Start: python -m praxis.aws_trainium.serve --config praxis/aws_trainium/configs/serve_yam_trn2.yaml
+# The sampler and session values are those of configs/serve_yam.yaml. The
+# Neuron sampler runs only these sampler values; a session that asks for
+# others is refused.
+model:
+  checkpoint: checkpoints/praxis-1-yam     # praxis checkpoint directory
+  vae_weights: weights/Wan2.2_VAE.pth      # public Wan2.2 VAE weights
+  text_encoder: weights/Qwen3.5-2B         # public Qwen3.5-2B (Hugging Face layout), runs on the CPU
+  embodiment: bimanual                     # the rig of the checkpoint
+neuron:
+  platform_target: trn2        # auto | trn2 | trn3 (auto reads the instance type)
+  tp_degree: 4                 # TP and EP degree: 8 on trn3 (the default), 4 on one trn2.3xlarge
+  cache: outputs/neuron_cache  # compiled graphs; keep it between boots
+  text_capacity: 64            # prompt tokens the policy holds (longer prompts are refused)
+  text_key_pack: on            # pack the valid text keys with the NKI kernel
+  layout: shared               # shared: one worker group (tp_degree LNC2 cores) serves depths 0 and 1
+  core_offsets: [0]            # first LNC2 core of each worker group (shared uses the first)
+  # Optimization switches (praxis/aws_trainium/README.md, "Optimization switches"):
+  # all on. Turn one off with --set neuron.<name>=off to measure it.
+  qkv_kernel: on                 # nkilib fused QKV, encoder and decoder
+  moe_kernel: nkilib_i           # BF16 routed experts: nkilib_i | nkilib_b | runway
+  moe_local_routing: on          # one-compare local expert routes
+  decoder_cp: on                 # decoder context parallelism (CP8)
+  encoder_sp: on                 # encoder sequence parallelism
+  encoder_gated_oproj_kernel: on # NKI gated attention output + o-proj (encoder)
+  encoder_rope_norm_kernel: on   # NKI RoPE + QK-norm (encoder)
+  action_split_attention: on     # split-attention action expert
+  action_layer_parallel_kv: on   # layer-parallel cross K/V of the action expert
+  action_kv_prefill: on          # the plan prefills the expert's cross K/V
+sampler:
+  num_steps: 2           # Euler steps per chunk (Neuron: 2)
+  cfg_scale: 1.0         # text guidance scale of the actions (Neuron: 1.0)
+  cfg_video_scale: 1.0   # text guidance scale of the video (Neuron: 1.0)
+  cfg_batched: false
+  layout: window_joint
+  t_shift: 1.0           # flow shift of the timestep grid (Neuron: 1.0)
+  solver: euler
+  action_steps: null
+session:
+  exec_horizon: 24                # command rows per call (null = the full chunk)
+  control_mode: none              # the bimanual rig has no other mode
+  context_mode: observed          # observed | stateless
+  max_context_chunks: 1           # executed chunks kept as context (Neuron: 0 or 1)
+  carry_mode: clean
+  skip_video_decoder: on          # Neuron: on
+  prompt: ""                      # task string until the robot sends one
+  schedule: periodic_chunked      # periodic_chunked | chunked | rtc (positronic 0.4.4+; older clients: ?schedule=chunked)
+  precompute: on                  # on | off (periodic sessions: periodic_chunked, rtc; no effect on schedule=chunked)
+  declare_ee_frame: on

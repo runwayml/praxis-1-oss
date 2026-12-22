@@ -59,7 +59,8 @@ results reproducible. `README.md` is the user guide.
 
 The extras of `pyproject.toml`: `kernels` (the text encoder kernels that
 praxis is checked with), `video`, `serve`, `sim`, `train`, `eval`, `nvfp4` (the
-optional routed NVFP4 inference on SM120 GPUs), `dev`.
+optional routed NVFP4 inference on SM120 GPUs), `neuron` (the Neuron SDK
+2.34.1 stack of `praxis/aws_trainium`), `dev`.
 
 ## Checks before a commit
 
