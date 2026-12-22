@@ -20,8 +20,8 @@ The routed experts can also run as MXFP8 on trn3 (see
 
 - A trn3 instance with at least 2 Trainium3 chips (8 LNC2 cores). With
   `neuron.layout: per_depth`, 4 chips (see [Layout](#layout)).
-- A [Neuron Deep Learning Container for torch-neuronx](https://github.com/aws-neuron/deep-learning-containers#torch-neuronx). The Neuron SDK 2.34.0 container image
-  `public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.0-ubuntu26.04`.
+- A [Neuron Deep Learning Container for torch-neuronx](https://github.com/aws-neuron/deep-learning-containers#torch-neuronx). The Neuron SDK 2.34.1 container image
+  `public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.1-ubuntu26.04`.
   Run every step in it.
 - Access to the gated checkpoint `runwayml/praxis-1-yam`: request it on its
   [Hugging Face page](https://huggingface.co/runwayml/praxis-1-yam) and wait
@@ -201,8 +201,8 @@ checkpoint directory, and refuses it on trn2.
 
 ## Install
 
-The container image `public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.0-ubuntu26.04`
-holds torch 2.14.0, torch-neuronx 2.14.3.1, neuronx-cc 2.29, nki 0.8.0 and
+The container image `public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.1-ubuntu26.04`
+holds torch 2.14.0, torch-neuronx 2.14.3.1, neuronx-cc 2.29, nki 0.8.1 and
 nkilib. Keep its Neuron stack, and add the host packages of the server and
 the text encoder (the `-c` constraint keeps the torch of the image):
 

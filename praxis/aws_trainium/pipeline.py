@@ -51,6 +51,7 @@ from torch import Tensor
 
 from praxis import bimanual
 from praxis.aws_trainium import trace
+from praxis.aws_trainium.rig import TrainiumBimanualSession
 from praxis.aws_trainium.text import CPUTextEncoder, pad_text
 from praxis.checkpoint import model_variant
 from praxis.robot_io import NormStats, text_encoder_prompt
@@ -62,8 +63,9 @@ from praxis.sampler import (
 logger = logging.getLogger(__name__)
 
 #: The rig of each embodiment: the rig module, its serve session and its
-#: default control mode (:data:`praxis.pipeline.RIGS`, bimanual only).
-RIGS = {"bimanual": (bimanual, bimanual.BimanualServeSession, "none")}
+#: default control mode (:data:`praxis.pipeline.RIGS`, bimanual only). The
+#: session skips the unused current-frame encode (:mod:`praxis.aws_trainium.rig`).
+RIGS = {"bimanual": (bimanual, TrainiumBimanualSession, "none")}
 
 #: The sampler layouts (:data:`praxis.model.LAYOUTS`).
 LAYOUTS = ("window_joint",)
@@ -314,7 +316,9 @@ class NeuronPolicy:
         else:
             # The workers keep the window latents: they cut the cleans themselves.
             key, total, lat = window
-            refs.update(latent_key=int(key), latent_total=int(total), latent_lat=int(lat))
+            refs.update(
+                latent_key=int(key), latent_total=int(total), latent_lat=int(lat)
+            )
         with self._lock:
             call = self._calls
             self._calls += 1
@@ -593,7 +597,9 @@ class EncodeMemo:
 class Session:
     """The context state of one robot episode (:class:`praxis.pipeline.Session`).
 
-    The rig state machine is :class:`praxis.bimanual.BimanualServeSession`.
+    The rig state machine is :class:`praxis.aws_trainium.rig.TrainiumBimanualSession`
+    (:class:`praxis.bimanual.BimanualServeSession` without the unused
+    current-frame encode).
     The Neuron sampler always skips the video decoder of the last step, so
     ``skip_last_video=False`` is refused.
 

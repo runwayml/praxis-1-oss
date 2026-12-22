@@ -640,7 +640,7 @@ class BimanualServeSession:
         )
         self.chunk_index = 0
         self.restart_count = 0
-        self._boundary_latents: list[torch.Tensor | None] = []
+        self._boundary_latents: list[torch.Tensor] = []
         self._boundary_poses: list[np.ndarray] = []
         self._cap = self.max_context_chunks + 1
 
@@ -701,18 +701,13 @@ class BimanualServeSession:
             else:
                 clip = self._clip({v: s[-(need + 1) : -1] for v, s in stacks.items()})
                 self.stream.append_executed(clip, pose16_history(obs, need))
+        cur = self.encode(cur_clip)
+        self._boundary_latents = [*self._boundary_latents, cur.detach()][-self._cap :]
+        self._boundary_poses = [*self._boundary_poses, pose16][-self._cap :]
         cleans = self.stream.cleans(self.encode)
         d = len(cleans)
         af = self.stream.anchor_frame()
-        # The latent of the current frame is the anchor only without a window
-        # (a cold start, a refill). With a window the anchor is the window
-        # start and no input reads the current frame: skip its encode. The
-        # list keeps None for a call that did not encode it; only its length
-        # is read (the chunk grid test above).
-        cur = self.encode(cur_clip).detach() if af is None else None
-        self._boundary_latents = [*self._boundary_latents, cur][-self._cap :]
-        self._boundary_poses = [*self._boundary_poses, pose16][-self._cap :]
-        anchor = cur if af is None else self.encode(af)
+        anchor = self._boundary_latents[-1] if af is None else self.encode(af)
         bp = self.stream.boundary_poses() if d else None
         if d == 0:
             poses = pose16[None].astype(np.float32)
